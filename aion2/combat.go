@@ -22,7 +22,24 @@ const (
 	// porque las fases pueden dejar al jefe sin recibir daño durante varios
 	// segundos. El encuentro se cierra antes si el jefe desaparece (42 36).
 	bossGrace = 60 * time.Second
+
+	// castOwnerWindow es cuánto tiempo después de lanzar una habilidad se puede
+	// atribuir a su lanzador un hechizo de suelo sin dueño que golpea con la
+	// misma habilidad base (ver resolveSummonOwnerLocked).
+	castOwnerWindow = 15 * time.Second
 )
+
+// castInfo es el último lanzamiento visto de una habilidad base.
+type castInfo struct {
+	actor int
+	at    time.Time
+}
+
+// isPlayerSkill indica si un id es una habilidad de clase de jugador (los ids
+// de 8 cifras 10M-29.9M; los de NPC y objetos van de 1M a 9.9M).
+func isPlayerSkill(skill int) bool {
+	return skill >= 10_000_000 && skill <= 29_999_999
+}
 
 // Entity es un objeto de juego visto en el cable: un jugador, un NPC o un summon.
 type Entity struct {
@@ -325,6 +342,15 @@ type Combat struct {
 	// habilidad y objetivo. Si después llegan ticks de HoT con la misma clave,
 	// esa cifra era la reserva del HoT y se retira (ver AddEffect).
 	pools map[hitKey]healPool
+
+	// casts guarda, por habilidad base (id/10000), el último jugador que la
+	// lanzó. inferred marca las entidades cuyo dueño se dedujo así, para
+	// olvidarlo si el juego reutiliza el id en otro spawn.
+	casts    map[int]castInfo
+	inferred map[int]bool
+	// summons son los NPC cuyo spawn 41 36 tiene un tipo de summon/hechizo de
+	// suelo: solo a ellos se les puede deducir dueño por lanzamiento.
+	summons map[int]bool
 }
 
 // healPool es una curación EffectDirect ya contada que aún puede resultar ser
@@ -342,7 +368,63 @@ func NewCombat() *Combat {
 		partyNames: map[string]partyInfo{},
 		party:      map[int]struct{}{},
 		pools:      map[hitKey]healPool{},
+		casts:      map[int]castInfo{},
+		inferred:   map[int]bool{},
+		summons:    map[int]bool{},
 	}
+}
+
+// MarkSummon marca un NPC como summon o hechizo de suelo (por el tipo de su
+// spawn), candidato a que se le deduzca el dueño por lanzamiento.
+func (c *Combat) MarkSummon(id int) {
+	if id <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.summons[id] = true
+}
+
+// NoteCast registra que actor ha usado skill en ts. Solo cuenta si actor es un
+// jugador conocido (propio, del grupo o ajeno): así el lanzamiento más reciente
+// gana aunque sea de un jugador fuera del grupo, y su hechizo de suelo no se
+// atribuye por error a un miembro.
+func (c *Combat) NoteCast(actor, skill int, ts time.Time) {
+	if actor <= 0 || !isPlayerSkill(skill) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entities[actor]
+	_, inParty := c.party[actor]
+	if actor != c.selfID && !inParty && (e == nil || !e.IsPlayer || e.NPC) {
+		return
+	}
+	c.casts[skill/10000] = castInfo{actor: actor, at: ts}
+}
+
+// resolveSummonOwnerLocked deduce el dueño de un hechizo de suelo o summon cuyo
+// spawn no trae ni nombre ni dueño (Bittercold Wind, Fire Wall del Hechicero):
+// la entidad golpea con la misma habilidad base que su lanzador acaba de usar,
+// así que se le asigna como dueño el último jugador que la lanzó dentro de
+// castOwnerWindow. Requiere c.mu.
+func (c *Combat) resolveSummonOwnerLocked(id, skill int, ts time.Time) {
+	if !isPlayerSkill(skill) {
+		return
+	}
+	e := c.entities[id]
+	if e == nil || !c.summons[id] || !e.NPC || e.Boss || e.IsPlayer || e.Owner > 0 || e.Name != "" {
+		return
+	}
+	ci, ok := c.casts[skill/10000]
+	if !ok || ci.actor == id {
+		return
+	}
+	if d := ts.Sub(ci.at); d < 0 || d > castOwnerWindow {
+		return
+	}
+	e.Owner = ci.actor
+	c.inferred[id] = true
 }
 
 // ensure devuelve la entidad con ese id, creándola si aún no existe.
@@ -437,6 +519,13 @@ func (c *Combat) MarkNPC(id int, owner int) {
 	e := c.ensure(id)
 	e.NPC = true
 	e.Removed = false
+	// Spawn nuevo: si el id se reutiliza, ni el tipo de summon ni el dueño
+	// deducido del anterior valen (el parser vuelve a marcar el summon).
+	delete(c.summons, id)
+	if c.inferred[id] {
+		delete(c.inferred, id)
+		e.Owner = 0
+	}
 	if owner > 0 {
 		e.Owner = owner
 	}
@@ -623,6 +712,9 @@ func (c *Combat) AddHit(ts time.Time, h Hit) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if !h.NPCSkill {
+		c.resolveSummonOwnerLocked(h.Actor, h.Skill, ts)
+	}
 	if h.NPCSkill {
 		// Habilidades de objeto/genéricas usadas por el propio grupo (pociones,
 		// pergaminos) comparten el rango de ids NPC: nunca son daño recibido.
@@ -690,6 +782,7 @@ func (c *Combat) AddEffect(ts time.Time, ef Effect) {
 		return
 	}
 	c.mu.Lock()
+	c.resolveSummonOwnerLocked(ef.Actor, ef.Skill, ts)
 	class := c.classifyEffectLocked(ef)
 	h := Hit{Target: ef.Target, Actor: ef.Actor, Skill: ef.Skill, HitType: 1}
 	switch class {

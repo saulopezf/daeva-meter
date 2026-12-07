@@ -332,11 +332,16 @@ func (p *Parser) parseSummonSpawn(pkt []byte, ts time.Time) {
 	}
 
 	owner := 0
+	summon := false
 	switch kind {
 	case 0x5F, 0x1F, 0x1D, 0x5D:
 		owner = p.summonOwner(pkt, o, id)
+		summon = true
 	}
 	p.combat.MarkNPC(id, owner)
+	if summon {
+		p.combat.MarkSummon(id)
+	}
 	// Los jefes de mazmorra comparten el flag 0x220c en los 16 bits bajos de la
 	// máscara de spawn. Es la señal que usa el modelo para aplicar bossGrace.
 	if mask&0xFFFF == 0x220c {

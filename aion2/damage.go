@@ -96,6 +96,11 @@ func (p *Parser) parseDamage(pkt []byte, allowEmbedded, requireTrusted bool) boo
 		if npcSkill && !p.combat.isKnownPlayer(target) {
 			break
 		}
+		// Cualquier registro de un jugador (también el lanzamiento sin cifra)
+		// sirve para atribuir después sus hechizos de suelo sin dueño.
+		if !npcSkill {
+			p.combat.NoteCast(actor, int(skill), p.now)
+		}
 		if off < len(pkt) {
 			off++ // uid
 		}

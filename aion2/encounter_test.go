@@ -420,6 +420,87 @@ func TestSummonAttributedByOwner(t *testing.T) {
 	}
 }
 
+// TestGroundSpellOwnerFromCast verifica que un hechizo de suelo sin nombre ni
+// dueño en su spawn se atribuye al jugador que acaba de lanzar la misma
+// habilidad base (Bittercold Wind: lanzamiento 15280140, golpes 15280142).
+func TestGroundSpellOwnerFromCast(t *testing.T) {
+	c := NewCombat()
+	c.SetSelfID(100)
+	c.SetParty([]rosterMember{{Name: "Sorc", Class: 25, Level: 45}})
+	c.SetIdentity(300, "Sorc", false, 0, 25, 45)
+	c.MarkNPC(500, 0)
+	c.MarkSummon(500)
+
+	t0 := time.Unix(1000, 0)
+	c.NoteCast(300, 15280140, t0)
+	c.AddHit(t0, Hit{Actor: 300, Target: 900, Skill: 15280140, Damage: 100, HitType: 1})
+	c.AddHit(t0.Add(2*time.Second), Hit{Actor: 500, Target: 900, Skill: 15280142, Damage: 40, HitType: 1})
+
+	snap := c.Snapshot(t0.Add(2 * time.Second))
+	if len(snap.Members) != 1 {
+		t.Fatalf("members = %+v, want a single merged row", snap.Members)
+	}
+	if m := snap.Members[0]; m.Name != "Sorc" || m.Damage != 140 {
+		t.Fatalf("row = %+v, want Sorc/140", m)
+	}
+}
+
+// TestGroundSpellStaleCastIgnored verifica que un lanzamiento fuera de
+// castOwnerWindow no sirve para atribuir el hechizo de suelo.
+func TestGroundSpellStaleCastIgnored(t *testing.T) {
+	c := NewCombat()
+	c.SetSelfID(100)
+	c.SetParty([]rosterMember{{Name: "Sorc", Class: 25, Level: 45}})
+	c.SetIdentity(300, "Sorc", false, 0, 25, 45)
+	c.MarkNPC(500, 0)
+	c.MarkSummon(500)
+
+	t0 := time.Unix(1000, 0)
+	c.NoteCast(300, 15280140, t0)
+	c.AddHit(t0.Add(20*time.Second), Hit{Actor: 500, Target: 900, Skill: 15280142, Damage: 40, HitType: 1})
+	if snap := c.Snapshot(t0.Add(20 * time.Second)); len(snap.Members) != 0 {
+		t.Fatalf("members = %+v, want none for a stale cast", snap.Members)
+	}
+}
+
+// TestGroundSpellBystanderCastWins verifica que si el último lanzamiento de la
+// habilidad es de un jugador ajeno, su hechizo de suelo no se cuenta al grupo.
+func TestGroundSpellBystanderCastWins(t *testing.T) {
+	c := NewCombat()
+	c.SetSelfID(100)
+	c.SetParty([]rosterMember{{Name: "Sorc", Class: 25, Level: 45}})
+	c.SetIdentity(300, "Sorc", false, 0, 25, 45)
+	c.SetIdentity(400, "Stranger", false, 0, 25, 45)
+	c.MarkNPC(500, 0)
+	c.MarkSummon(500)
+
+	t0 := time.Unix(1000, 0)
+	c.NoteCast(300, 15280140, t0)
+	c.NoteCast(400, 15280140, t0.Add(time.Second))
+	c.AddHit(t0.Add(2*time.Second), Hit{Actor: 500, Target: 900, Skill: 15280142, Damage: 40, HitType: 1})
+	if snap := c.Snapshot(t0.Add(2 * time.Second)); len(snap.Members) != 0 {
+		t.Fatalf("members = %+v, want none (the bystander cast last)", snap.Members)
+	}
+}
+
+// TestBossNeverGetsInferredOwner verifica que un NPC que no es summon (el jefe)
+// nunca recibe dueño deducido aunque use una habilidad de rango de jugador.
+func TestBossNeverGetsInferredOwner(t *testing.T) {
+	c := NewCombat()
+	c.SetSelfID(100)
+	c.MarkBoss(900)
+	t0 := time.Unix(1000, 0)
+	c.NoteCast(100, 15280140, t0)
+	c.AddHit(t0, Hit{Actor: 900, Target: 100, Skill: 15280142, Damage: 40, HitType: 1})
+	c.AddHit(t0, Hit{Actor: 100, Target: 900, Skill: 12240000, Damage: 100, HitType: 1})
+	if e := findEntity(t, c, 900); e.Owner != 0 {
+		t.Fatalf("boss owner = %d, want none", e.Owner)
+	}
+	if snap := c.Snapshot(t0); len(snap.Members) != 1 || snap.Members[0].Damage != 100 {
+		t.Fatalf("members = %+v, want self with 100", snap.Members)
+	}
+}
+
 // TestForeignSummonIgnored verifica que una mascota de un jugador fuera del grupo
 // no se cuenta.
 func TestForeignSummonIgnored(t *testing.T) {

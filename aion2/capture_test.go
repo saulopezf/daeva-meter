@@ -314,6 +314,61 @@ func TestCaptureDraupnirBossPhaseNoReset(t *testing.T) {
 	}
 }
 
+// TestCaptureFireTempleSorcererSummons reproduce Fire Temple (difícil) con tres
+// jefes. Los hechizos de suelo del Hechicero (Bittercold Wind, Fire Wall) llegan
+// como entidades sin nombre ni dueño y antes se perdían (~1M en el último jefe).
+// Las cifras de referencia vienen de otro medidor sobre el mismo combate.
+func TestCaptureFireTempleSorcererSummons(t *testing.T) {
+	path := capturePath("session-20261207-180811.txt")
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("capture not present: %v", err)
+	}
+
+	combat, snap := replayCapture(t, path)
+	if !snap.IsBoss || snap.BossID != 17025 {
+		t.Fatalf("last encounter boss = %q id=%d, want #17025", snap.Boss, snap.BossID)
+	}
+	if snap.Elapsed < 109 || snap.Elapsed > 110.5 {
+		t.Errorf("elapsed = %.1f, want ~109.6s", snap.Elapsed)
+	}
+	if n := len(combat.History(time.Time{})); n != 2 {
+		t.Errorf("history = %d encounters, want the two earlier bosses", n)
+	}
+
+	want := map[string]int64{
+		"Cleric":   7_540_000,
+		"Sorcerer": 6_850_000,
+		"Chanter":  6_230_000,
+		"Templar":  5_510_000,
+		"Ranger":   3_740_000,
+	}
+	byClass := map[string]MemberStat{}
+	for _, m := range snap.Members {
+		byClass[m.Class] = m
+	}
+	for class, ref := range want {
+		m, ok := byClass[class]
+		if !ok {
+			t.Errorf("no %s row in %+v", class, snap.Members)
+			continue
+		}
+		if d := float64(m.Damage-ref) / float64(ref); d < -0.01 || d > 0.01 {
+			t.Errorf("%s damage = %d, want %d ±1%%", class, m.Damage, ref)
+		}
+	}
+
+	sorc := byClass["Sorcerer"]
+	skills := map[string]int64{}
+	for _, s := range combat.MemberDetailFor(time.Time{}, snap.ID, sorc.Key, MetricDamage).Skills {
+		skills[s.Name] += s.Damage
+	}
+	for _, name := range []string{"Bittercold Wind", "Fire Wall"} {
+		if skills[name] <= 0 {
+			t.Errorf("Sorcerer breakdown lacks %q: %v", name, skills)
+		}
+	}
+}
+
 func contains(list []string, s string) bool {
 	for _, v := range list {
 		if v == s {
