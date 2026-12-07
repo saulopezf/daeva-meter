@@ -116,8 +116,16 @@ func TestCaptureTemplar(t *testing.T) {
 	if m.Class != "Templar" {
 		t.Errorf("member class = %q, want Templar", m.Class)
 	}
-	if m.Damage != 666964 || m.Hits != 89 || m.Crits != 25 {
-		t.Errorf("damage/hits/crits = %d/%d/%d, want 666964/89/25", m.Damage, m.Hits, m.Crits)
+	// 666964/89 de golpes directos (04 38) más 40856 en 20 ticks de DoT (05 38):
+	// 10 de Punishment y 10 del Theostone de Santras.
+	if m.Damage != 707820 || m.Hits != 109 || m.Crits != 25 {
+		t.Errorf("damage/hits/crits = %d/%d/%d, want 707820/109/25", m.Damage, m.Hits, m.Crits)
+	}
+	// Poach drena vida: su curación llega como 05 38 (EffectDirect sin ticks)
+	// sobre uno mismo, 2506. Warding Strike (2002+2094) y Noble Armor (3253)
+	// llegan como 04 38 con cifra sobre uno mismo y también cuentan.
+	if len(snap.Healing) != 1 || snap.Healing[0].Value != 9855 || snap.Healing[0].Hits != 4 {
+		t.Errorf("healing = %+v, want 9855 in 4 hits (Poach + Warding Strike + Noble Armor)", snap.Healing)
 	}
 }
 
@@ -247,8 +255,58 @@ func TestCaptureDraupnirBossPhaseNoReset(t *testing.T) {
 	for _, m := range snap.Members {
 		total += m.Damage
 	}
-	if total < 7_800_000 {
-		t.Errorf("total damage = %d, want the merged boss fight (>7.8M)", total)
+	// Antes se aceptaba >7.8M, pero ese total incluía como daño los 04 38 de
+	// curación de los sanadores sobre el grupo. Sin ellos y con los DoT de 05 38
+	// queda en ~7.74M.
+	if total < 7_700_000 {
+		t.Errorf("total damage = %d, want the merged boss fight (>7.7M)", total)
+	}
+	// Ninguna habilidad de curación debe aparecer en el desglose de daño.
+	for _, m := range snap.Members {
+		d := combat.MemberDetailFor(time.Time{}, snap.ID, m.Key, MetricDamage)
+		for _, s := range d.Skills {
+			switch s.Name {
+			case "Recuperation", "Radiant Benediction", "Radiant Recovery", "Healing Light":
+				t.Errorf("%s damage breakdown contains heal skill %q (%d)", m.Name, s.Name, s.Damage)
+			}
+		}
+	}
+	// Con un Clérigo y dos Chanters en el grupo, la pestaña de curación no puede
+	// estar vacía y el Clérigo debe encabezarla.
+	if len(snap.Healing) < 3 {
+		t.Fatalf("healing = %+v, want at least the three healers", snap.Healing)
+	}
+	if snap.Healing[0].Class != "Cleric" || snap.Healing[0].Value < 200_000 {
+		t.Errorf("top healer = %+v, want the Cleric with >200k", snap.Healing[0])
+	}
+	// Las curaciones directas del Clérigo (04 38 con cifra sobre el grupo) deben
+	// estar en su pestaña de curación, y sus DoT (05 38) en la de daño.
+	cleric := snap.Healing[0].Key
+	heals := map[string]int64{}
+	for _, s := range combat.MemberDetailFor(time.Time{}, snap.ID, cleric, MetricHealing).Skills {
+		heals[s.Name] += s.Damage
+	}
+	for _, name := range []string{"Healing Light", "Radiant Benediction", "Radiant Recovery", "Light of Regeneration"} {
+		if heals[name] <= 0 {
+			t.Errorf("Cleric healing breakdown lacks %q: %v", name, heals)
+		}
+	}
+	// Light of Regeneration es un HoT: su reserva (EffectDirect) no se suma a
+	// los ticks. Con la reserva duplicada pasaba de 100k.
+	if v := heals["Light of Regeneration"]; v > 60_000 {
+		t.Errorf("Light of Regeneration = %d, want <60k (HoT pool counted twice?)", v)
+	}
+	dots := map[string]int64{}
+	for _, s := range combat.MemberDetailFor(time.Time{}, snap.ID, cleric, MetricDamage).Skills {
+		dots[s.Name] += s.Damage
+	}
+	for _, name := range []string{"Chain of Torment", "Earth Punishment", "Debilitating Mark"} {
+		if dots[name] < 30_000 {
+			t.Errorf("Cleric damage %q = %d, want its DoT ticks included (>30k)", name, dots[name])
+		}
+	}
+	if len(snap.Taken) == 0 {
+		t.Error("taken is empty, want damage received during the boss fight")
 	}
 	e := findEntity(t, combat, 62324)
 	if !e.Boss || !e.Removed {

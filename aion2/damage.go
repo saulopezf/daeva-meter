@@ -89,9 +89,11 @@ func (p *Parser) parseDamage(pkt []byte, allowEmbedded, requireTrusted bool) boo
 			break
 		}
 		npcSkill := skill >= 1_000_000 && skill <= 9_999_999
-		// Una habilidad de NPC solo se acepta cuando un mob ataca a un jugador
-		// conocido: así se descarta daño recibido de otras fuentes.
-		if npcSkill && !(p.combat.isMob(actor) && p.combat.isKnownPlayer(target)) {
+		// Una habilidad de NPC solo se acepta cuando el objetivo es un jugador
+		// conocido (o del grupo): así se descartan lecturas falsas. No se exige
+		// haber visto el spawn del mob; los que aparecieron antes de empezar a
+		// capturar también deben contar como daño recibido.
+		if npcSkill && !p.combat.isKnownPlayer(target) {
 			break
 		}
 		if off < len(pkt) {

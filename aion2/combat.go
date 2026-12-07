@@ -54,6 +54,31 @@ type Hit struct {
 	NPCSkill    bool
 }
 
+// Tipos de efecto 05 38 que transportan una cifra de vida.
+const (
+	// EffectDirect es un efecto instantáneo (el drenaje de Poach) o la
+	// aplicación de un HoT, y entonces amount es la reserva que repartirán sus
+	// ticks (EffectTick). Se cuenta al llegar y se retira si llegan ticks.
+	EffectDirect   = 9
+	EffectPeriodic = 10 // tick de un efecto periódico (DoT, a veces HoT)
+	EffectTick     = 11 // tick de un HoT con reserva (la cifra es el tick)
+)
+
+// maxDirectHeal es el tope (exclusivo) de una curación directa leída de 04 38.
+// Algunas habilidades propias (Defiance) envían 100000 como valor centinela.
+const maxDirectHeal = 100_000
+
+// Effect es un resultado de efecto 05 38: curaciones, HoT y DoT. A diferencia de
+// Hit, el paquete no dice si la cifra es daño o curación; lo decide AddEffect
+// según la relación entre actor y objetivo.
+type Effect struct {
+	Target int
+	Actor  int
+	Skill  int
+	Amount int
+	Kind   int
+}
+
 // Metric identifica una de las tres vistas de la sesión.
 type Metric string
 
@@ -257,9 +282,11 @@ func newEncounter(id int) *encounter {
 	}
 }
 
-// hasData indica si el encuentro tiene algo que merezca conservarse.
+// hasData indica si el encuentro merece conservarse en el historial. Hace falta
+// daño infligido: el daño recibido puede abrir un encuentro, pero si el grupo no
+// llega a atacar (un mob que golpea al pasar) no es un combate que interese.
 func (e *encounter) hasData() bool {
-	return len(e.damage) > 0 || len(e.healing) > 0 || len(e.taken) > 0
+	return len(e.damage) > 0
 }
 
 type partyInfo struct {
@@ -277,6 +304,11 @@ type Combat struct {
 	// Lo usan los tests.
 	OnHit func(Hit)
 
+	// OnEffect, si se define, se llama por cada efecto 05 38 que llega a
+	// AddEffect junto con su clasificación ("heal", "damage", "taken" o
+	// "drop"). Lo usan los tests y la herramienta de replay.
+	OnEffect func(e Effect, class string)
+
 	entities map[int]*Entity
 	byName   map[string]int
 
@@ -288,6 +320,18 @@ type Combat struct {
 
 	partyNames map[string]partyInfo
 	party      map[int]struct{}
+
+	// pools guarda la última curación 05 38 de tipo EffectDirect por actor,
+	// habilidad y objetivo. Si después llegan ticks de HoT con la misma clave,
+	// esa cifra era la reserva del HoT y se retira (ver AddEffect).
+	pools map[hitKey]healPool
+}
+
+// healPool es una curación EffectDirect ya contada que aún puede resultar ser
+// la reserva de un HoT.
+type healPool struct {
+	enc    *encounter
+	amount int
 }
 
 // NewCombat devuelve un modelo de combate vacío.
@@ -297,6 +341,7 @@ func NewCombat() *Combat {
 		byName:     map[string]int{},
 		partyNames: map[string]partyInfo{},
 		party:      map[int]struct{}{},
+		pools:      map[hitKey]healPool{},
 	}
 }
 
@@ -320,7 +365,7 @@ func (c *Combat) SetSelfID(id int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	wasUnknown := c.selfID == 0
-	c.selfID = id
+	c.replaceSelfLocked(id)
 	e := c.ensure(id)
 	e.Self = true
 	e.IsPlayer = true
@@ -346,13 +391,25 @@ func (c *Combat) SetIdentity(id int, name string, self bool, server, class, leve
 		e.Self = true
 		e.IsPlayer = true
 		e.Server, e.Class, e.Level = server, class, level
-		c.selfID = id
+		c.replaceSelfLocked(id)
 		if wasUnknown {
 			c.cur = nil
 		}
 	} else if name != "" {
 		e.IsPlayer = true
 	}
+}
+
+// replaceSelfLocked fija el id del jugador local y quita la marca Self de la
+// entidad anterior, para que un cambio de id (relog, cambio de canal) no deje
+// dos filas marcadas como propias. Requiere c.mu.
+func (c *Combat) replaceSelfLocked(id int) {
+	if c.selfID > 0 && c.selfID != id {
+		if old := c.entities[c.selfID]; old != nil {
+			old.Self = false
+		}
+	}
+	c.selfID = id
 }
 
 // SetName registra un nombre descubierto por un registro que no es de identidad
@@ -554,11 +611,8 @@ func (c *Combat) AddHit(ts time.Time, h Hit) {
 	if h.Actor <= 0 {
 		return
 	}
-	if h.Actor == h.Target {
-		if h.NPCSkill {
-			return
-		}
-		total = 0 // el auto-daño nunca cuenta; la autocuración sí
+	if h.Actor == h.Target && h.NPCSkill {
+		return
 	}
 	if total <= 0 && h.Heal <= 0 {
 		return
@@ -570,11 +624,36 @@ func (c *Combat) AddHit(ts time.Time, h Hit) {
 	defer c.mu.Unlock()
 
 	if h.NPCSkill {
-		c.addTakenLocked(ts, h, total)
+		// Habilidades de objeto/genéricas usadas por el propio grupo (pociones,
+		// pergaminos) comparten el rango de ids NPC: nunca son daño recibido.
+		if c.selfID > 0 && c.isGroupActorLocked(h.Actor) {
+			return
+		}
+		c.addTakenLocked(ts, h, total, true)
 		return
 	}
 	if !c.isGroupActorLocked(h.Actor) {
+		// Daño recibido de un mob cuya habilidad no está en el rango NPC (o de
+		// un mob cuyo spawn no se vio): el actor no es del grupo ni de otro
+		// jugador y el objetivo sí es del grupo.
+		if c.selfID > 0 && !c.isPlayerSideLocked(h.Actor) {
+			c.addTakenLocked(ts, h, total, true)
+		}
 		return
+	}
+	// No hay fuego amigo ni auto-daño: un 04 38 con cifra de un miembro del
+	// grupo sobre otro (o sobre sí mismo) es una curación directa (Healing
+	// Light, Radiant Benediction, Radiant Recovery, la parte instantánea de
+	// Recuperation, Absorb Essence...) y su cifra es lo curado a ese objetivo.
+	// En 05 38 solo llegan los HoT, que no repiten esta cifra (ver AddEffect).
+	if total > 0 && (h.Actor == h.Target || c.isGroupTargetLocked(h.Target)) {
+		if h.Heal <= 0 && total < maxDirectHeal {
+			h.Heal = total
+		}
+		total = 0
+		if h.Heal <= 0 {
+			return
+		}
 	}
 
 	var enc *encounter
@@ -592,6 +671,122 @@ func (c *Combat) AddHit(ts time.Time, h Hit) {
 	if h.Heal > 0 && enc != nil {
 		c.addHealingLocked(enc, ts, h)
 	}
+}
+
+// AddEffect incorpora un resultado de efecto 05 38 (curación directa, HoT o
+// DoT). El paquete no distingue daño de curación, así que se clasifica por la
+// relación entre actor y objetivo:
+//
+//   - actor del grupo sobre un miembro del grupo (o sobre sí mismo): curación.
+//   - actor del grupo sobre un objetivo que no es jugador: daño (DoT).
+//   - actor hostil sobre un miembro del grupo: daño recibido.
+//   - cualquier otra combinación se descarta.
+//
+// Como la curación, los efectos no abren encuentros: un DoT o un HoT que sigue
+// corriendo tras la pelea no debe crear un combate nuevo. La excepción es el
+// daño de un DoT del grupo, que se trata igual que un golpe directo.
+func (c *Combat) AddEffect(ts time.Time, ef Effect) {
+	if ef.Amount <= 0 || ef.Actor <= 0 || ef.Target <= 0 {
+		return
+	}
+	c.mu.Lock()
+	class := c.classifyEffectLocked(ef)
+	h := Hit{Target: ef.Target, Actor: ef.Actor, Skill: ef.Skill, HitType: 1}
+	switch class {
+	case "heal":
+		key := hitKey{actor: ef.Actor, skill: ef.Skill, target: ef.Target}
+		if ef.Kind == EffectTick {
+			// El primer tick de un HoT revela que el EffectDirect previo era su
+			// reserva y no una curación: se retira para no contarlo dos veces.
+			if p, ok := c.pools[key]; ok {
+				delete(c.pools, key)
+				removeHealing(p.enc, key, p.amount)
+			}
+		}
+		h.Heal = ef.Amount
+		if enc := c.liveEncounterLocked(ts); enc != nil {
+			c.addHealingLocked(enc, ts, h)
+			if ef.Kind == EffectDirect {
+				c.pools[key] = healPool{enc: enc, amount: ef.Amount}
+			}
+		}
+	case "damage":
+		h.Damage = ef.Amount
+		enc := c.cur
+		if enc == nil || enc.closed || c.splitLocked(ts, h.Target) {
+			c.archiveCurrentLocked()
+			enc = c.newEncounterLocked(ts)
+			c.cur = enc
+		}
+		c.addDamageLocked(enc, ts, h, ef.Amount)
+	case "taken":
+		h.NPCSkill = true
+		c.addTakenLocked(ts, h, ef.Amount, false)
+	}
+	cb := c.OnEffect
+	c.mu.Unlock()
+	if cb != nil {
+		cb(ef, class)
+	}
+}
+
+// removeHealing deshace una curación ya sumada con addHealingLocked (un golpe,
+// sin crítico). Requiere c.mu.
+func removeHealing(enc *encounter, key hitKey, amount int) {
+	enc.healing[key.actor] -= int64(amount)
+	enc.healHits[key.actor]--
+	if enc.healing[key.actor] <= 0 {
+		delete(enc.healing, key.actor)
+		delete(enc.healHits, key.actor)
+	}
+	if acc := enc.healBreakdown[key]; acc != nil {
+		acc.damage -= int64(amount)
+		acc.hits--
+		if acc.hits <= 0 || acc.damage <= 0 {
+			delete(enc.healBreakdown, key)
+		}
+	}
+}
+
+// classifyEffectLocked decide qué es un efecto 05 38. Requiere c.mu.
+func (c *Combat) classifyEffectLocked(ef Effect) string {
+	targetGroup := c.isGroupTargetLocked(ef.Target)
+	if ef.Actor == ef.Target {
+		if targetGroup {
+			return "heal" // autocuración: poción, Recuperation, HoT propio...
+		}
+		return "drop"
+	}
+	actorGroup := c.selfID > 0 && c.isGroupActorLocked(ef.Actor)
+	switch {
+	case actorGroup && targetGroup:
+		return "heal"
+	case actorGroup && !c.isPlayerSideLocked(ef.Target):
+		return "damage"
+	case !actorGroup && targetGroup && !c.isPlayerSideLocked(ef.Actor):
+		return "taken"
+	}
+	return "drop"
+}
+
+// isPlayerSideLocked indica si una entidad es un jugador conocido o un
+// summon/hechizo de suelo de uno. Sirve para no tomar la curación de un jugador
+// ajeno como daño recibido ni un efecto sobre otro jugador como daño infligido.
+// Requiere c.mu.
+func (c *Combat) isPlayerSideLocked(id int) bool {
+	e := c.entities[id]
+	if e == nil {
+		return false
+	}
+	if e.IsPlayer && !e.NPC {
+		return true
+	}
+	if e.Owner > 0 {
+		if o := c.entities[e.Owner]; o != nil && o.IsPlayer {
+			return true
+		}
+	}
+	return false
 }
 
 // addDamageLocked acumula un golpe de daño infligido. Requiere c.mu.
@@ -658,13 +853,22 @@ func (c *Combat) addHealingLocked(enc *encounter, ts time.Time, h Hit) {
 
 // addTakenLocked acumula un golpe de daño recibido por un miembro del grupo.
 // Requiere c.mu.
-func (c *Combat) addTakenLocked(ts time.Time, h Hit, total int) {
+func (c *Combat) addTakenLocked(ts time.Time, h Hit, total int, open bool) {
 	if total <= 0 || !c.isGroupTargetLocked(h.Target) {
 		return
 	}
 	enc := c.liveEncounterLocked(ts)
 	if enc == nil {
-		return
+		if !open {
+			return
+		}
+		// Recibir un golpe directo es combate aunque el grupo aún no haya
+		// atacado. lastDamage se fija para que el primer golpe propio no parta
+		// el encuentro recién abierto.
+		c.archiveCurrentLocked()
+		enc = c.newEncounterLocked(ts)
+		enc.lastDamage = ts
+		c.cur = enc
 	}
 	enc.taken[h.Target] += int64(total)
 	enc.takenHits[h.Target]++

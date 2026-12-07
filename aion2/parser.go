@@ -17,6 +17,11 @@ const (
 type Parser struct {
 	combat *Combat
 
+	// OnPacket, si se define, recibe cada frame (con su varint de longitud)
+	// antes de parsearlo. Lo usa la herramienta de replay para volcar frames
+	// crudos al diagnosticar el protocolo.
+	OnPacket func(pkt []byte)
+
 	mu   sync.Mutex
 	bufs map[int64][]byte
 	now  time.Time
@@ -182,10 +187,15 @@ func (p *Parser) parsePacket(pkt []byte, ts time.Time) {
 	if n <= 0 || n+1 >= len(pkt) {
 		return
 	}
+	if p.OnPacket != nil {
+		p.OnPacket(pkt)
+	}
 	op := [2]byte{pkt[n], pkt[n+1]}
 	switch op {
 	case [2]byte{0x04, 0x38}: // daño / curación
 		p.parseDamage(pkt, enableEmbeddedDamage, false)
+	case [2]byte{0x05, 0x38}: // efectos: curación, HoT, DoT
+		p.parseEffect(pkt)
 	case opIdentitySelf:
 		p.parseIdentityAt(pkt, n, true)
 	case opIdentityOther:
