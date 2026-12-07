@@ -339,14 +339,47 @@ func (p *Parser) parseSummonSpawn(pkt []byte, ts time.Time) {
 		summon = true
 	}
 	p.combat.MarkNPC(id, owner)
-	if summon {
+	npcID := spawnNpcID(pkt, o)
+	info, known := NpcInfoFor(npcID)
+	if npcID > 0 {
+		p.combat.SetNpcID(id, npcID)
+	}
+	if summon || (known && info.Summon) {
 		p.combat.MarkSummon(id)
 	}
 	// Los jefes de mazmorra comparten el flag 0x220c en los 16 bits bajos de la
-	// máscara de spawn. Es la señal que usa el modelo para aplicar bossGrace.
+	// máscara de spawn. Es la señal que usa el modelo para aplicar bossGrace. El
+	// flag de jefe del catálogo NO se usa aquí: incluye jefes intermedios y adds
+	// con nombre que, marcados como jefe, parten el combate en trozos al
+	// alternar objetivo (ver TestBossDifferentBossSplits).
 	if mask&0xFFFF == 0x220c {
 		p.combat.MarkBoss(id)
 	}
+}
+
+// spawnNpcID lee el id de plantilla del NPC de un spawn 41 36. o apunta justo
+// tras el id de entidad:
+//
+//	type1 type2 flag [len name...] npcId(u32 LE)
+//
+// flag == 1 indica que antes del npcId va un nombre con prefijo de longitud (el
+// dueño de un summon, p. ej. el Divine Aura de un Clérigo). Devuelve 0 si el
+// frame no llega hasta el npcId.
+func spawnNpcID(pkt []byte, o int) int {
+	if o+3 > len(pkt) {
+		return 0
+	}
+	at := o + 3
+	if pkt[o+2] == 1 {
+		if at >= len(pkt) {
+			return 0
+		}
+		at += 1 + int(pkt[at])
+	}
+	if at+4 > len(pkt) {
+		return 0
+	}
+	return int(binary.LittleEndian.Uint32(pkt[at:]))
 }
 
 // summonOwner resuelve el dueño de un summon usando los patrones conocidos

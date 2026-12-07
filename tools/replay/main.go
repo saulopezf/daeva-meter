@@ -125,7 +125,14 @@ func main() {
 			if e.Owner > 0 {
 				owner = fmt.Sprintf(" owner=#%d", e.Owner)
 			}
-			fmt.Printf("  #%-8d %-7s %-12s lvl=%-3d %s%s\n", e.ID, kind, cls, e.Level, e.Name, owner)
+			npc := ""
+			if e.NpcID > 0 {
+				npc = fmt.Sprintf(" npc=%d", e.NpcID)
+				if n := aion2.NpcName(e.NpcID); n != "" {
+					npc += " " + n
+				}
+			}
+			fmt.Printf("  #%-8d %-7s %-12s lvl=%-3d %s%s%s\n", e.ID, kind, cls, e.Level, e.Name, owner, npc)
 		}
 	}
 

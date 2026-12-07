@@ -120,6 +120,28 @@ sirve desde `elementalist.webp` y `Brawler` desde `fighter.webp`.
 > El catálogo y los assets van embebidos en el `.exe`. Después de cambiarlos hay
 > que recompilar para que los cambios lleguen a la aplicación.
 
+## Catálogo de NPC
+
+Los jefes y summons tampoco traen nombre en el cable: su aparición (`41 36`)
+lleva el id de plantilla del NPC (u32 tras el id de entidad, dos bytes de tipo y
+un flag; si el flag es `1`, antes va el nombre del dueño). Los nombres están en
+`aion2/npc_catalog.json`, embebido en el ejecutable:
+
+```json
+{"id": 2320371, "name": "Kromede's Desire", "boss": true, "instance": "Fire Temple (Conquest)"}
+{"id": 2920655, "summon": true}
+```
+
+- `name` es el nombre en inglés. Es obligatorio salvo en los summons.
+- `boss` e `instance` son informativos. La detección de jefe sigue siendo la
+  máscara `0x220c` del spawn: el flag del catálogo incluye jefes intermedios que
+  partirían el combate.
+- `summon` marca los summons y hechizos de suelo de jugador. Se usa para deducir
+  su dueño por lanzamiento.
+
+El nombre del catálogo solo se usa para mostrar (título del combate e
+historial). Si un jefe no está en el catálogo, aparece como `Jefe #<id>`.
+
 ## Próximas mejoras
 
 - Daño desglosado por enemigo (el acumulador interno ya guarda el objetivo).

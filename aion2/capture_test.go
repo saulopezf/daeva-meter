@@ -245,8 +245,8 @@ func TestCaptureDraupnirBossPhaseNoReset(t *testing.T) {
 	}
 
 	combat, snap := replayCapture(t, path)
-	if !snap.IsBoss || snap.BossID != 62324 || snap.Boss != "Jefe #62324" {
-		t.Fatalf("boss = %q id=%d isBoss=%v, want Jefe #62324", snap.Boss, snap.BossID, snap.IsBoss)
+	if !snap.IsBoss || snap.BossID != 62324 || snap.Boss != "Transcendent Bakarma" {
+		t.Fatalf("boss = %q id=%d isBoss=%v, want Transcendent Bakarma #62324", snap.Boss, snap.BossID, snap.IsBoss)
 	}
 	if snap.Elapsed < 112 || snap.Elapsed > 114 {
 		t.Errorf("elapsed = %.1f, want ~113s", snap.Elapsed)
@@ -325,14 +325,17 @@ func TestCaptureFireTempleSorcererSummons(t *testing.T) {
 	}
 
 	combat, snap := replayCapture(t, path)
-	if !snap.IsBoss || snap.BossID != 17025 {
-		t.Fatalf("last encounter boss = %q id=%d, want #17025", snap.Boss, snap.BossID)
+	if !snap.IsBoss || snap.BossID != 17025 || snap.Boss != "Kromede's Desire" {
+		t.Fatalf("last encounter boss = %q id=%d, want Kromede's Desire #17025", snap.Boss, snap.BossID)
 	}
 	if snap.Elapsed < 109 || snap.Elapsed > 110.5 {
 		t.Errorf("elapsed = %.1f, want ~109.6s", snap.Elapsed)
 	}
-	if n := len(combat.History(time.Time{})); n != 2 {
-		t.Errorf("history = %d encounters, want the two earlier bosses", n)
+	// El historial va del más reciente al más antiguo; el nombre sale del
+	// catálogo de NPC por el id de plantilla del spawn.
+	hist := combat.History(time.Time{})
+	if len(hist) != 2 || hist[0].Boss != "Black Smoke Murute" || hist[1].Boss != "Red Spark Ignus" {
+		t.Errorf("history = %+v, want Black Smoke Murute and Red Spark Ignus", hist)
 	}
 
 	want := map[string]int64{

@@ -54,6 +54,20 @@ type Entity struct {
 	Owner    int // id del dueño para summons/mascotas
 	Boss     bool
 	Removed  bool
+	NpcID    int // id de plantilla del spawn 41 36 (catálogo de NPC)
+}
+
+// displayName es el nombre visible de una entidad: el que trajo el cable o, si
+// no hay, el del catálogo de NPC por su id de plantilla. No se guarda en Name
+// porque Name decide el grupo y la fusión de summons por nombre.
+func displayName(e *Entity) string {
+	if e == nil {
+		return ""
+	}
+	if e.Name != "" {
+		return e.Name
+	}
+	return NpcName(e.NpcID)
 }
 
 // Hit es un evento de daño/curación producido por el parser de daño.
@@ -374,6 +388,16 @@ func NewCombat() *Combat {
 	}
 }
 
+// SetNpcID registra el id de plantilla de un NPC (del spawn 41 36).
+func (c *Combat) SetNpcID(id, npcID int) {
+	if id <= 0 || npcID <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensure(id).NpcID = npcID
+}
+
 // MarkSummon marca un NPC como summon o hechizo de suelo (por el tipo de su
 // spawn), candidato a que se le deduzca el dueño por lanzamiento.
 func (c *Combat) MarkSummon(id int) {
@@ -519,9 +543,11 @@ func (c *Combat) MarkNPC(id int, owner int) {
 	e := c.ensure(id)
 	e.NPC = true
 	e.Removed = false
-	// Spawn nuevo: si el id se reutiliza, ni el tipo de summon ni el dueño
-	// deducido del anterior valen (el parser vuelve a marcar el summon).
+	// Spawn nuevo: si el id se reutiliza, ni el tipo de summon, ni la
+	// plantilla, ni el dueño deducido del anterior valen (el parser los vuelve
+	// a fijar tras MarkNPC).
 	delete(c.summons, id)
+	e.NpcID = 0
 	if c.inferred[id] {
 		delete(c.inferred, id)
 		e.Owner = 0
@@ -1187,11 +1213,7 @@ func (c *Combat) snapshotLocked(now time.Time, enc *encounter) Snapshot {
 	if enc.boss && enc.mainTarget > 0 {
 		snap.IsBoss = true
 		snap.BossID = enc.mainTarget
-		name := ""
-		if e := c.entsFor(enc)[enc.mainTarget]; e != nil {
-			name = e.Name
-		}
-		if name != "" {
+		if name := displayName(c.entsFor(enc)[enc.mainTarget]); name != "" {
 			snap.Boss = name
 		} else {
 			snap.Boss = "Jefe #" + itoa(enc.mainTarget)
@@ -1262,10 +1284,7 @@ func (c *Combat) summaryLocked(now time.Time, enc *encounter) EncounterSummary {
 	}
 	if enc.boss && enc.mainTarget > 0 {
 		s.BossID = enc.mainTarget
-		name := ""
-		if e := c.entsFor(enc)[enc.mainTarget]; e != nil {
-			name = e.Name
-		}
+		name := displayName(c.entsFor(enc)[enc.mainTarget])
 		if name == "" {
 			name = "Jefe #" + itoa(enc.mainTarget)
 		}
